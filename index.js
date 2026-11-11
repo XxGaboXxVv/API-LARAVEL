@@ -9,12 +9,12 @@ app.use(bp.json());
 
 
 const pool = mysql.createPool({
-
-  host:'31.170.167.204',
-     user:'u569522830_codemasters408',
-     password:'Codem@sters123',
-     database:'u569522830_lasacacias',
-     port:3306,
+    host: process.env.DB_HOST || '31.97.136.214',
+    user: process.env.DB_USER || 'u569522830_codemasters408',
+    password: process.env.DB_PASSWORD || 'Codem@sters123',
+    database: process.env.DB_NAME || 'lasacacias',
+    port: 3306,
+    charset: 'utf8mb4',
     waitForConnections: true,       // Espera si se supera el límite
     connectionLimit: 20,            // ✅ MÁXIMO 10 conexiones simultáneas
     queueLimit: 0,                  // Sin límite en cola de espera
