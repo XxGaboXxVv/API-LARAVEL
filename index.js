@@ -224,6 +224,97 @@ app.post('/DEL_PERSONA', async (req, res) => {
     }
 });
 
+async function syncUsuarioEstadoDesdePersona(nombres, emails, estadoPersona) {
+    const estado = Number(estadoPersona);
+    if (![1, 2, 3, 4].includes(estado)) return;
+
+    const cleanEmails = [...new Set(emails.filter(Boolean).map(e => String(e).trim().toLowerCase()).filter(e => e.includes('@')))];
+    const cleanNames = [...new Set(nombres.filter(Boolean).map(n => String(n).trim().toUpperCase()))];
+
+    let userIds = [];
+    if (cleanEmails.length > 0) {
+        const placeholders = cleanEmails.map(() => '?').join(',');
+        const [rows] = await pool.query(
+            `SELECT ID_USUARIO FROM TBL_MS_USUARIO WHERE LOWER(TRIM(EMAIL)) COLLATE utf8mb4_general_ci IN (${placeholders})`,
+            cleanEmails
+        );
+        userIds = rows.map(r => r.ID_USUARIO);
+    }
+
+    if (userIds.length === 0 && cleanNames.length > 0) {
+        const placeholders = cleanNames.map(() => '?').join(',');
+        const [rows] = await pool.query(
+            `SELECT ID_USUARIO FROM TBL_MS_USUARIO WHERE UPPER(TRIM(NOMBRE_USUARIO)) COLLATE utf8mb4_general_ci IN (${placeholders})`,
+            cleanNames
+        );
+        userIds = rows.map(r => r.ID_USUARIO);
+    }
+
+    if (userIds.length === 0) return;
+
+    const idPlaceholders = userIds.map(() => '?').join(',');
+    if (estado === 1) {
+        await pool.query(
+            `UPDATE TBL_MS_USUARIO SET ID_ESTADO_USUARIO = ?, INTENTOS_FALLIDOS = 0, INTENTOS_FALLIDOS_OTP = 0, ULTIMOS_INTENTOS_FALLIDOS = NULL WHERE ID_USUARIO IN (${idPlaceholders})`,
+            [estado, ...userIds]
+        );
+    } else if (estado === 2 || estado === 3) {
+        await pool.query(
+            `UPDATE TBL_MS_USUARIO SET ID_ESTADO_USUARIO = ?, SESION_ACTIVA = NULL WHERE ID_USUARIO IN (${idPlaceholders})`,
+            [estado, ...userIds]
+        );
+    } else {
+        await pool.query(
+            `UPDATE TBL_MS_USUARIO SET ID_ESTADO_USUARIO = ? WHERE ID_USUARIO IN (${idPlaceholders})`,
+            [estado, ...userIds]
+        );
+    }
+}
+
+async function syncPersonaEstadoDesdeUsuario(nombres, emails, estadoUsuario) {
+    const estado = Number(estadoUsuario);
+    if (![1, 2, 3, 4].includes(estado)) return;
+
+    const cleanEmails = [...new Set(emails.filter(Boolean).map(e => String(e).trim().toLowerCase()))];
+    const cleanNames = [...new Set(nombres.filter(Boolean).map(n => String(n).trim().toUpperCase()))];
+    if (cleanEmails.length === 0 && cleanNames.length === 0) return;
+
+    const conditions = [];
+    const params = [];
+
+    if (cleanEmails.length > 0) {
+        const emailPlaceholders = cleanEmails.map(() => '?').join(',');
+        conditions.push(`LOWER(TRIM(c.DESCRIPCION)) COLLATE utf8mb4_general_ci IN (${emailPlaceholders})`);
+        params.push(...cleanEmails);
+    }
+
+    if (cleanNames.length > 0) {
+        const namePlaceholders = cleanNames.map(() => '?').join(',');
+        if (cleanEmails.length > 0) {
+            const emailPlaceholders = cleanEmails.map(() => '?').join(',');
+            conditions.push(`(UPPER(TRIM(p.NOMBRE_PERSONA)) COLLATE utf8mb4_general_ci IN (${namePlaceholders}) AND (c.DESCRIPCION IS NULL OR c.DESCRIPCION NOT LIKE '%@%' OR LOWER(TRIM(c.DESCRIPCION)) COLLATE utf8mb4_general_ci IN (${emailPlaceholders})))`);
+            params.push(...cleanNames, ...cleanEmails);
+        } else {
+            conditions.push(`UPPER(TRIM(p.NOMBRE_PERSONA)) COLLATE utf8mb4_general_ci IN (${namePlaceholders})`);
+            params.push(...cleanNames);
+        }
+    }
+
+    const [rows] = await pool.query(
+        `SELECT p.ID_PERSONA FROM TBL_PERSONAS p LEFT JOIN TBL_CONTACTOS c ON c.ID_CONTACTO = p.ID_CONTACTO WHERE ${conditions.join(' OR ')}`,
+        params
+    );
+
+    const personaIds = rows.map(r => r.ID_PERSONA);
+    if (personaIds.length === 0) return;
+
+    const idPlaceholders = personaIds.map(() => '?').join(',');
+    await pool.query(
+        `UPDATE TBL_PERSONAS SET ID_ESTADO_PERSONA = ? WHERE ID_PERSONA IN (${idPlaceholders})`,
+        [estado, ...personaIds]
+    );
+}
+
 // Actualizar a la tabla PERSONAS
 app.post('/PUT_PERSONA', async (req, res) => {
     const {
@@ -231,6 +322,7 @@ app.post('/PUT_PERSONA', async (req, res) => {
         P_NOMBRE_PERSONA,
         P_ID_NACIONALIDAD,
         P_DNI_PERSONA,
+        P_NUM_CARNET_EXTRANJERO,
         P_ID_CONTACTO,
         P_ID_TIPO_PERSONA,
         P_ID_ESTADO_PERSONA,
@@ -240,22 +332,40 @@ app.post('/PUT_PERSONA', async (req, res) => {
     } = req.body;
 
     try {
+        const [prevRows] = await pool.query(
+            `SELECT p.NOMBRE_PERSONA, p.ID_ESTADO_PERSONA, c.DESCRIPCION AS CONTACTO
+             FROM TBL_PERSONAS p
+             LEFT JOIN TBL_CONTACTOS c ON c.ID_CONTACTO = p.ID_CONTACTO
+             WHERE p.ID_PERSONA = ? LIMIT 1`,
+            [P_ID_PERSONA]
+        );
+        const prev = prevRows[0] || {};
+
         await pool.query(
             "CALL UPD_TBL_PERSONA(?,?,?,?,?,?,?,?,?,?,?)",
             [
                 P_ID_PERSONA,
                 P_NOMBRE_PERSONA,
-                P_ID_NACIONALIDAD,
-                P_DNI_PERSONA,
-                P_NUM_CARNET_EXTRANJERO,
-                P_ID_CONTACTO,
-                P_ID_TIPO_PERSONA,
-                P_ID_ESTADO_PERSONA,
-                P_ID_PARENTESCO,
-                P_ID_CONDOMINIO,
-                P_ID_PADRE
+                P_ID_NACIONALIDAD ?? null,
+                P_DNI_PERSONA ?? null,
+                P_NUM_CARNET_EXTRANJERO ?? null,
+                P_ID_CONTACTO ?? null,
+                P_ID_TIPO_PERSONA ?? null,
+                P_ID_ESTADO_PERSONA ?? null,
+                P_ID_PARENTESCO ?? null,
+                P_ID_CONDOMINIO ?? null,
+                P_ID_PADRE ?? null
             ]
         );
+
+        const estadoFinal = P_ID_ESTADO_PERSONA ?? prev.ID_ESTADO_PERSONA;
+        if (estadoFinal !== undefined && estadoFinal !== null) {
+            await syncUsuarioEstadoDesdePersona(
+                [prev.NOMBRE_PERSONA, P_NOMBRE_PERSONA],
+                [prev.CONTACTO],
+                estadoFinal
+            );
+        }
 
         res.send("Actualizado correctamente !!");
     } catch (err) {
@@ -1280,6 +1390,12 @@ app.post('/PUT_USUARIO', async (req, res) => {
     } = req.body;
 
     try {
+        const [prevRows] = await pool.query(
+            "SELECT NOMBRE_USUARIO, EMAIL, ID_ESTADO_USUARIO FROM TBL_MS_USUARIO WHERE ID_USUARIO = ? LIMIT 1",
+            [P_ID_USUARIO]
+        );
+        const prev = prevRows[0] || {};
+
         const [rows, fields] = await pool.query(
             "CALL UPD_TBL_MS_USUARIO (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             [
@@ -1297,6 +1413,17 @@ app.post('/PUT_USUARIO', async (req, res) => {
                 P_INTENTOS_FALLIDOS_OTP,
                 P_ULTIMOS_INTENTOS_FALLIDOS
             ]
+        );
+
+        const estadoFinal = Number(P_ID_ESTADO_USUARIO ?? prev.ID_ESTADO_USUARIO);
+        if (estadoFinal === 2 || estadoFinal === 3) {
+            await pool.query("UPDATE TBL_MS_USUARIO SET SESION_ACTIVA = NULL WHERE ID_USUARIO = ?", [P_ID_USUARIO]);
+        }
+
+        await syncPersonaEstadoDesdeUsuario(
+            [prev.NOMBRE_USUARIO, P_NOMBRE_USUARIO],
+            [prev.EMAIL, P_EMAIL],
+            estadoFinal
         );
 
         res.send("Actualizado correctamente !!");
